@@ -1,0 +1,59 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isAdmin() {
+      return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    function isApprovedDriver() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/drivers/$(request.auth.uid))
+        && get(/databases/$(database)/documents/drivers/$(request.auth.uid)).data.isApproved == true;
+    }
+
+    // Admins are created manually in the console (doc id = admin's UID).
+    match /admins/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    match /products/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /drivers/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      // A driver can only create THEIR OWN profile, unapproved, with their verified phone number.
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['driverId','name','phone','isApproved','fcmToken','createdAt'])
+        && request.resource.data.isApproved == false
+        && request.resource.data.phone == request.auth.token.phone_number;
+      // A driver can only refresh their own push token. Approval is admin-only.
+      allow update: if isAdmin()
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fcmToken']));
+      allow delete: if isAdmin();
+    }
+
+    match /orders/{id} {
+      allow create: if signedIn()
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.get('assignedDriverId', null) == null;
+
+      allow read: if isAdmin()
+        || (signedIn() && resource.data.customerId == request.auth.uid)
+        || (isApprovedDriver() && resource.data.assignedDriverId == request.auth.uid);
+
+      allow update: if isAdmin()
+        || (isApprovedDriver()
+            && resource.data.assignedDriverId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt'])
+            && request.resource.data.status in ['on_the_way','delivered']);
+
+      allow delete: if isAdmin();
+    }
+  }
+}
